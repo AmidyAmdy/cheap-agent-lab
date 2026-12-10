@@ -65,6 +65,8 @@ def exec_sql(conn, sql, timeout_s=0.5):
 def make_run_sql(conn):
     def run_sql(sql: str) -> str:
         """Выполняет SQL и возвращает до 10 строк или ошибку."""
+        if not isinstance(sql, str) or not sql.strip():
+            return "Tool error: sql must be a non-empty string"
         return str(exec_sql(conn, sql))
 
     return run_sql

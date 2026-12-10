@@ -3,7 +3,8 @@ from contextlib import closing
 
 import ollama
 
-from cheap_agents_lab.sql.describe import get_schema
+from cheap_agents_lab.agent import AgentLimitError, run_agent
+from cheap_agents_lab.sql.describe import get_schema as make_demo_schema
 from cheap_agents_lab.sql.verifier import check_sql, make_demo_db, make_run_sql
 
 MODEL = "qwen3.5:9b"
@@ -51,33 +52,33 @@ def run_case(conn, question, reference_sql):
         {"role": "user", "content": f"{question} Перед тем как писать SQL, запроси схему через get_schema. Затем проверь черновик через run_sql и при ошибке исправь запрос. {FORMAT}"}
     ]
 
-    for _ in range(5):
-        answer = ollama.chat(model=MODEL, messages=messages, tools=[get_schema, run_sql])
-        if answer.message.tool_calls:
-            messages.append(answer.message)
-            for call in answer.message.tool_calls:
-                name = call.function.name
-                print("Tool:", name, flush=True)
-                if name == "get_schema":
-                    schema = get_schema()(conn)
-                    result = schema if isinstance(schema, str) and schema else "Tool error: схема недоступна"
-                elif name == "run_sql":
-                    sql = (call.function.arguments or {}).get("sql")
-                    result = run_sql(sql) if isinstance(sql, str) and sql.strip() else "Tool error: sql должен быть непустой строкой"
-                else:
-                    result = f"Tool error: неизвестный инструмент {name}"
-                messages.append({"role": "tool", "tool_name": name, "content": result})
-        else:
-            answer = (answer.message.content or "").strip()
-            print("SQL:", answer)
-            sql = unwrap_sql(answer)
-            if sql != answer:
-                print("Формат: снята Markdown-обёртка.")
-            passed = bool(sql) and check_sql(conn, sql, reference_sql)
-            print("PASSED\n" if passed else "FAILED\n", flush=True)
-            return passed
-    print("FAILED: не удалось получить SQL после 5 попыток.\n")
-    return False
+    def get_schema() -> str:
+        """Возвращает схему учебной SQLite-базы."""
+        schema = make_demo_schema()(conn)
+        return schema if isinstance(schema, str) and schema else "Tool error: схема недоступна"
+
+    tools = [get_schema, run_sql]
+
+    def show_event(event):
+        if event["event"] == "tool_result":
+            print("Tool:", event["name"], flush=True)
+
+    try:
+        answer = run_agent(
+            lambda history: ollama.chat(model=MODEL, messages=history, tools=tools),
+            messages, tools, max_steps=5, on_event=show_event,
+        ).strip()
+    except AgentLimitError:
+        print("FAILED: не удалось получить SQL после 5 попыток.\n")
+        return False
+
+    print("SQL:", answer)
+    sql = unwrap_sql(answer)
+    if sql != answer:
+        print("Формат: снята Markdown-обёртка.")
+    passed = bool(sql) and check_sql(conn, sql, reference_sql)
+    print("PASSED\n" if passed else "FAILED\n", flush=True)
+    return passed
 
 
 def main():
