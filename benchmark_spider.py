@@ -12,7 +12,7 @@ from statistics import median
 import httpx
 import ollama
 
-from cheap_agents_lab.agent import run_agent
+from cheap_agents_lab.agent import AgentLimitError, run_agent
 from cheap_agents_lab.sql.verifier import make_run_sql
 from main import MODEL, unwrap_sql
 
@@ -123,12 +123,15 @@ def predict(client, args, mode, conn, question, schema, counters, trace=None):
             counters["calls"] += 1
         elif event["event"] == "tool_result":
             counters["tools"][event["name"]] += 1
+        elif event["event"] == "stop":
+            counters["stop_reason"] = event["reason"]
         if trace is not None:
             trace.append(event)
 
     result = run_agent(
         generate, messages, tools, max_steps=1 if tools is None else args.max_steps,
         on_event=collect,
+        timeout_s=args.timeout_s, max_output_tokens=args.max_output_tokens
     )
     return unwrap_sql(result)
 
@@ -155,6 +158,8 @@ def main():
     parser.add_argument("--max-rows", type=positive, default=50_000)
     parser.add_argument("--output", type=Path, help="new JSONL file; existing files are not overwritten")
     parser.add_argument("--gold-only", action="store_true", help="validate reference SQL without Ollama")
+    parser.add_argument("--timeout-s", type=positive, help="seconds for every question, including model calls and tool calls")
+    parser.add_argument("--max-output-tokens", type=positive, help="stop if the model produces more than this many tokens")
     args = parser.parse_args()
     if args.offset < 0:
         parser.error("--offset must be >= 0")
@@ -186,6 +191,9 @@ def main():
             parser.error(f"Ollama or model {args.model} unavailable: {error}")
     if args.output:
         try:
+            if args.output.parent == Path('.'):
+                args.output = Path(__file__).parent / 'runs' / 'spider' / args.output
+            args.output.parent.mkdir(parents=True, exist_ok=True)
             output = args.output.open("x", encoding="utf-8", buffering=1)
         except OSError as error:
             parser.error(str(error))
@@ -233,6 +241,8 @@ def main():
                         status = "pass" if same_result(rows, gold, ordered) else "wrong_result"
                     except (ollama.ResponseError, ConnectionError, httpx.HTTPError) as error:
                         status, error_detail = "model_error", str(error)
+                    except AgentLimitError as error:
+                        status, error_detail = "agent_limit", str(error)
                     except (OSError, sqlite3.Error, ValueError) as error:
                         status, error_detail = "prediction_error", str(error)
 
@@ -246,7 +256,8 @@ def main():
                     record = {
                         "split": args.split, "index": index, "db_id": db_id,
                         "question": question, "mode": mode, "model": args.model,
-                        "seed": args.seed, "status": status, "gold_sql": reference,
+                        "seed": args.seed, "status": status, "stop_reason": counters.get("stop_reason"), 
+                        "gold_sql": reference,
                         "prediction_sql": candidate, "error": error_detail,
                         "latency_s": elapsed, "model_calls": counters["calls"],
                         "tool_calls": counters["tools"], "trace": trace,
