@@ -10,3 +10,6 @@ wheels/
 .venv
 spider_data/
 runs/
+
+.env
+russian_trusted_root_ca_pem.crt
